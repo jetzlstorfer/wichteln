@@ -85,19 +85,18 @@ export function attachStatic(app: Hono, storage: Storage, options: StaticOptions
   app.get('/', renderIndex);
   app.get('/index.html', renderIndex);
 
-  app.use(
-    '*',
-    serveStatic({
-      root: options.clientDir,
-      onFound: (filePath, c) => {
-        const rel = path.relative(options.clientDir, filePath).replace(/\\/g, '/');
-        if (rel.startsWith('assets/')) c.header('Cache-Control', 'public, max-age=31536000, immutable');
-        else if (rel.startsWith('img/') || rel.startsWith('icons/') || rel.startsWith('fonts/'))
-          c.header('Cache-Control', 'public, max-age=604800');
-        else c.header('Cache-Control', 'public, max-age=3600');
-      },
-    }),
-  );
+  const serveFile = serveStatic({ root: options.clientDir });
+  app.use('*', async (c, next) => {
+    // onFound runs after the native Fetch response has copied the context headers.
+    const response = await serveFile(c, next);
+    if (!response || !response.ok) return response;
+    const urlPath = c.req.path;
+    let cache = 'public, max-age=3600';
+    if (urlPath.startsWith('/assets/')) cache = 'public, max-age=31536000, immutable';
+    else if (/^\/(img|icons|fonts)\//.test(urlPath)) cache = 'public, max-age=604800';
+    response.headers.set('Cache-Control', cache);
+    return response;
+  });
 
   // Missing build files should 404 instead of returning the app shell.
   app.get('/assets/*', (c) => c.text('Not found', 404));
