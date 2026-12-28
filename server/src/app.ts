@@ -113,9 +113,9 @@ export function createApp(storage: Storage, options: AppOptions = {}) {
   const limits = { general: [600, 5 * 60_000], create: [10, 60 * 60_000], claim: [30, 10 * 60_000], chat: [40, 10 * 60_000] } as const;
   const clientIp = (c: Context) => {
     if (options.trustProxy) {
-      // ACA appends the verified ingress client IP after any caller-supplied entries.
-      const forwarded = c.req.header('x-forwarded-for')?.split(',').map((s) => s.trim()).filter(Boolean);
-      if (forwarded?.length) return forwarded[forwarded.length - 1];
+      // Azure ingress may append a client port; it must not create a new bucket per connection.
+      const forwarded = c.req.header('x-forwarded-for')?.split(',').at(-1)?.trim();
+      if (forwarded) return forwarded.replace(/^(\d+\.\d+\.\d+\.\d+):\d+$/, '$1').replace(/^\[([:\da-f]+)\]:\d+$/i, '$1');
     }
     return (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket?.remoteAddress ?? 'unknown';
   };

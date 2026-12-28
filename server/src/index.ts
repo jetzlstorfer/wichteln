@@ -2,17 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
-import { compress } from 'hono/compress';
-import { createApp } from './app';
 import { openStorage } from './storage';
 import { runMaintenance } from './maintenance';
-import { attachStatic } from './static';
+import { createWebApp } from './static';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const port = Number(process.env.PORT ?? 8787);
 const host = process.env.HOST ?? '0.0.0.0';
 const clientDir = path.resolve(process.env.CLIENT_DIR ?? path.join(here, '../client'));
-const trustProxy = ['1', 'true', 'yes'].includes((process.env.TRUST_PROXY ?? '').toLowerCase());
 
 async function main() {
   const storage = await openStorage();
@@ -24,16 +21,11 @@ async function main() {
     return;
   }
 
-  const app = createApp(storage, { trustProxy });
-  const publicUrl = process.env.PUBLIC_URL ||
-    (process.env.CONTAINER_APP_HOSTNAME ? `https://${process.env.CONTAINER_APP_HOSTNAME}` : undefined);
-
-  if (fs.existsSync(path.join(clientDir, 'index.html'))) {
-    app.use('*', compress());
-    attachStatic(app, storage, { clientDir, publicUrl, trustProxy });
-  } else {
+  const hasClient = fs.existsSync(path.join(clientDir, 'index.html'));
+  if (!hasClient) {
     console.warn(`[wichteln] No client build in ${clientDir} – serving the API only (use "npm run dev" for the UI).`);
   }
+  const app = createWebApp(storage, hasClient ? clientDir : undefined);
 
   const server = serve({ fetch: app.fetch, port, hostname: host }, (info) => {
     console.log(`[wichteln] 🎄 läuft auf http://localhost:${info.port}`);

@@ -1,51 +1,18 @@
 targetScope = 'resourceGroup'
 
-@description('Azure region supporting Container Apps Consumption.')
+@description('Azure region supporting Functions Flex Consumption.')
 param location string = resourceGroup().location
 
-@description('Lowercase letters, digits and single hyphens; start with a letter and end with a letter or digit.')
+@description('Keep this prefix and resource group unchanged to reuse the existing tables and identity.')
 @minLength(2)
 @maxLength(20)
 param namePrefix string = 'wichteln'
 
-@description('False bootstraps infrastructure only. True requires an existing application image in the registry.')
-param deployApp bool = false
-
-@description('Repository inside the provisioned ACR.')
-@minLength(1)
-param imageRepository string = 'wichteln'
-
-@description('Immutable tag, or sha256:<64 hex characters>. Required when deployApp=true; ignored otherwise.')
-param imageTag string = ''
-
-@description('Optional HTTPS public base URL. Empty lets the application use CONTAINER_APP_HOSTNAME at runtime.')
+@description('Canonical HTTPS origin for invitation previews. Defaults to the Function App hostname.')
 param publicUrl string = ''
 
-@description('Existing ingress custom-domain bindings, including certificate IDs. Preserve these on every release.')
-param customDomains array = []
-
-@minValue(1)
-@maxValue(10)
-param maxReplicas int = 2
-
-@minValue(1)
-@maxValue(10)
-param minReplicas int = 1
-
-@description('Opt in to potentially sensitive console/system logs and their ingestion charges. Off by default.')
-param enableLogAnalytics bool = false
-
-@allowed([
-  30
-  60
-  90
-])
-param logRetentionDays int = 30
-
-@description('Log Analytics daily ingestion cap in GB. A cost guardrail, not a guaranteed hard spending limit.')
-@minValue(1)
-@maxValue(10)
-param logDailyQuotaGb int = 1
+@description('Disable during migration while another scheduler is responsible for retention.')
+param enableMaintenance bool = true
 
 param tags object = {
   application: 'wichteln'
@@ -58,7 +25,7 @@ var tableNames = [
   'WichtelnRates'
 ]
 var tableContributorRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3')
-var acrPullRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '7f951dda-4ed3-4680-a7ca-43fe172d538d')
+var blobOwnerRoleId = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'b7e6dc6d-f1e8-4753-8033-0f276bb0955b')
 
 resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
   name: 'st${suffix}'
@@ -110,102 +77,111 @@ resource storageRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   }
 }
 
-resource registry 'Microsoft.ContainerRegistry/registries@2025-04-01' = {
-  name: 'acr${suffix}'
-  location: location
-  tags: tags
-  sku: {
-    name: 'Basic'
-  }
+resource blobs 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01' existing = {
+  parent: storage
+  name: 'default'
+}
+
+resource packages 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
+  parent: blobs
+  name: 'function-releases'
   properties: {
-    adminUserEnabled: false
-    anonymousPullEnabled: false
-    publicNetworkAccess: 'Enabled'
-    policies: {
-      azureADAuthenticationAsArmPolicy: {
-        status: 'enabled'
-      }
-    }
+    publicAccess: 'None'
   }
 }
 
-resource registryRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(registry.id, identity.id, acrPullRoleId)
-  scope: registry
+// The Functions host stores keys, timer checkpoints and leases in Blob Storage.
+resource blobRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(storage.id, identity.id, blobOwnerRoleId)
+  scope: storage
   properties: {
     principalId: identity.properties.principalId
     principalType: 'ServicePrincipal'
-    roleDefinitionId: acrPullRoleId
+    roleDefinitionId: blobOwnerRoleId
   }
 }
 
-resource workspace 'Microsoft.OperationalInsights/workspaces@2023-09-01' = if (enableLogAnalytics) {
-  name: '${namePrefix}-logs'
+resource plan 'Microsoft.Web/serverfarms@2024-04-01' = {
+  name: '${namePrefix}-flex'
   location: location
   tags: tags
+  kind: 'functionapp'
+  sku: {
+    name: 'FC1'
+    tier: 'FlexConsumption'
+  }
   properties: {
-    sku: {
-      name: 'PerGB2018'
-    }
-    retentionInDays: logRetentionDays
-    workspaceCapping: {
-      dailyQuotaGb: logDailyQuotaGb
-    }
+    reserved: true
   }
 }
 
-resource environment 'Microsoft.App/managedEnvironments@2025-01-01' = {
-  name: '${namePrefix}-environment'
+resource app 'Microsoft.Web/sites@2024-04-01' = {
+  name: '${namePrefix}-fn-${suffix}'
   location: location
   tags: tags
-  properties: {
-    appLogsConfiguration: enableLogAnalytics ? {
-      destination: 'log-analytics'
-      logAnalyticsConfiguration: {
-        customerId: workspace!.properties.customerId
-        sharedKey: workspace!.listKeys().primarySharedKey
-      }
-    } : {}
-    workloadProfiles: [
-      {
-        name: 'Consumption'
-        workloadProfileType: 'Consumption'
-      }
-    ]
+  kind: 'functionapp,linux'
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: {
+      '${identity.id}': {}
+    }
   }
-}
-
-module workloads 'workloads.bicep' = if (deployApp) {
-  name: '${namePrefix}-workloads'
-  params: {
-    location: location
-    namePrefix: namePrefix
-    tags: tags
-    environmentId: environment.id
-    identityId: identity.id
-    identityClientId: identity.properties.clientId
-    tableEndpoint: storage.properties.primaryEndpoints.table
-    registryServer: registry.properties.loginServer
-    imageRepository: imageRepository
-    imageTag: imageTag
-    publicUrl: publicUrl
-    customDomains: customDomains
-    maxReplicas: maxReplicas
-    minReplicas: minReplicas
+  properties: {
+    serverFarmId: plan.id
+    httpsOnly: true
+    siteConfig: {
+      minTlsVersion: '1.2'
+    }
+    functionAppConfig: {
+      runtime: {
+        name: 'node'
+        version: '24'
+      }
+      scaleAndConcurrency: {
+        instanceMemoryMB: 512
+        maximumInstanceCount: 40
+        alwaysReady: []
+      }
+      deployment: {
+        storage: {
+          type: 'blobContainer'
+          value: '${storage.properties.primaryEndpoints.blob}${packages.name}'
+          authentication: {
+            type: 'UserAssignedIdentity'
+            userAssignedIdentityResourceId: identity.id
+          }
+        }
+      }
+    }
   }
   dependsOn: [
     tables
     storageRole
-    registryRole
+    blobRole
   ]
+  resource settings 'config' = {
+    name: 'appsettings'
+    properties: {
+      AzureWebJobsStorage__accountName: storage.name
+      AzureWebJobsStorage__credential: 'managedidentity'
+      AzureWebJobsStorage__clientId: identity.properties.clientId
+      AzureWebJobsDisableHomepage: 'true'
+      'AzureWebJobs.maintenance.Disabled': string(!enableMaintenance)
+      NODE_ENV: 'production'
+      AZURE_CLIENT_ID: identity.properties.clientId
+      STORAGE_BACKEND: 'azure'
+      TABLE_ENDPOINT: storage.properties.primaryEndpoints.table
+      TABLE_ROUNDS: tableNames[0]
+      TABLE_LINKS: tableNames[1]
+      TABLE_RATES: tableNames[2]
+      PUBLIC_URL: publicUrl
+      TRUST_PROXY: 'true'
+    }
+  }
 }
 
-output registryName string = registry.name
-output registryLoginServer string = registry.properties.loginServer
 output storageAccountName string = storage.name
 output tableEndpoint string = storage.properties.primaryEndpoints.table
 output managedIdentityClientId string = identity.properties.clientId
-output environmentName string = environment.name
-output appName string = deployApp ? workloads!.outputs.appName : ''
-output appUrl string = deployApp ? workloads!.outputs.appUrl : ''
-output maintenanceJobName string = deployApp ? workloads!.outputs.maintenanceJobName : ''
+output appName string = app.name
+output appUrl string = 'https://${app.properties.defaultHostName}'

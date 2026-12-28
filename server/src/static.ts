@@ -2,8 +2,22 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Context, Hono } from 'hono';
 import { serveStatic } from '@hono/node-server/serve-static';
+import { compress } from 'hono/compress';
+import { createApp } from './app';
 import type { Storage } from './storage';
 import { TOKEN_PATTERN } from './util';
+
+export function createWebApp(storage: Storage, clientDir?: string) {
+  const trustProxy = ['1', 'true', 'yes'].includes((process.env.TRUST_PROXY ?? '').toLowerCase());
+  const app = createApp(storage, { trustProxy });
+  if (clientDir) {
+    app.use('*', compress());
+    const publicUrl = process.env.PUBLIC_URL ||
+      (process.env.WEBSITE_HOSTNAME ? `https://${process.env.WEBSITE_HOSTNAME}` : undefined);
+    attachStatic(app, storage, { clientDir, publicUrl, trustProxy });
+  }
+  return app;
+}
 
 export interface StaticOptions {
   clientDir: string;

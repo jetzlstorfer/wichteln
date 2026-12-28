@@ -67,13 +67,15 @@ npm run lint         # Biome: TypeScript, React und JavaScript-Skripte (keine Wa
 npm test             # Vitest: Auslosung + API
 npm run test:tables  # gesamte Suite mit eigenem Azurite, Zufallsport und temporären Testdaten
 npm run verify       # Lint, Typen, beide Test-Backends, Build und HTTP-/Aufräum-Test des Bundles
+pwsh -File infra/package.ps1 # nach dem Build: dist/wichteln.zip
+npm run test:functions # ZIP mit Azure Functions Core Tools 4 und isoliertem Azurite testen
 npm run typecheck    # TypeScript für Client und Server
 npm run assets       # Bilder aus design/source in client/public/img neu erzeugen
 ```
 
 Tipp: Mit `FAKE_TODAY=2026-12-10 npm run dev:server` lässt sich der Adventkalender oder die Bescherung ausprobieren.
 
-CI führt `npm run verify` inklusive Linting aus. Generierte Dateien in `dist/`, `coverage/` und lokale Daten in `data/` sind vom Linting ausgeschlossen.
+CI führt `npm run verify` aus und prüft das fertige Paket zusätzlich im lokalen Functions-Host. Generierte Dateien in `dist/`, `coverage/` und lokale Daten in `data/` sind vom Linting ausgeschlossen.
 `biome.json` aktiviert gezielte Korrektheitsregeln, unter anderem für unbenutzte Variablen und Imports, unerreichbaren Code, doppelte Schlüssel und die Aufrufreihenfolge von React Hooks. Formatierung und Import-Sortierung bleiben unverändert.
 
 ### Aufbau
@@ -85,19 +87,19 @@ CI führt `npm run verify` inklusive Linting aus. Generierte Dateien in `dist/`,
 | `shared/` | Gemeinsame Typen & Limits für Client und Server |
 | `design/source/` | Original-Illustrationen (Christkind, Strohstern, Packerl, Adventkranz …) |
 | `scripts/` | Bildverarbeitung (sharp) für responsive WebP-Varianten, Icons und OG-Bild |
-| `infra/` | Bicep für Container Apps Consumption, Table Storage, Registry, Managed Identity und Aufräum-Job |
+| `infra/` | Bicep für Azure Functions Flex Consumption, Storage und Managed Identity, Paketierung und Veröffentlichung |
 
-`npm run build` erzeugt `dist/client` (statische Dateien) und `dist/server/index.js` (ein einziges Bundle ohne `node_modules`).
+`npm run build` erzeugt `dist/client` (Frontend), `dist/server/index.js` (lokaler Node-Server) sowie `dist/functions.js`, `dist/host.json` und `dist/package.json` für Azure Functions. Beide Server-Bundles laufen ohne mitgelieferte `node_modules`.
 
 ## Hosting
 
-### Azure Container Apps Consumption
+### Azure Functions Flex Consumption
 
-Die vollständige Anleitung und die Bicep-Parameter stehen in [infra/README.md](infra/README.md). Die Bereitstellung ist absichtlich zweistufig: zuerst Infrastruktur und Registry, danach das echte, gebaute Image und die App. **Es gibt kein automatisches Deployment.** Bicep-Kompilierung und lokale Tests erstellen keine Azure-Ressourcen.
+Eine Function App liefert Frontend, Einladungs-Vorschauen, PWA-Manifest und API unter derselben Adresse aus. Der HTTP-Trigger verwendet dieselbe Hono-App wie der lokale Server. Die drei Tabellen und die Managed Identity bleiben erhalten. Es gibt keine dauerhaft reservierte Instanz; der erste Aufruf nach einer Pause kann etwas länger dauern. Speicher, Transaktionen, Aufrufe und ausgehende Daten können Kosten verursachen.
 
-Die App liefert Frontend und API gemeinsam aus, kann bei Inaktivität auf null Replikate skalieren und nutzt eine Managed Identity statt gespeicherter Storage-Schlüssel. Der erste Aufruf nach einer Pause kann deshalb langsamer sein. ACR Basic, gespeicherte Daten, Transaktionen und Aufräum-Jobs sind auch bei wenig Nutzung nicht zwangsläufig kostenlos.
+Ein Timer in derselben Function App startet die Bereinigung täglich um 02:00 UTC, auch ohne Besucher. Bei Fehlern erfolgen bis zu drei Wiederholungen. Für lokale Entwicklung bei Bedarf `npm run maintenance` aufrufen.
 
-Ein geplanter Container-Apps-Job führt alle sechs Stunden `node dist/server/index.js --maintenance` aus. Für lokale Entwicklung bei Bedarf `npm run maintenance` aufrufen. Es gibt keinen Aufräum-Timer im Webserver, der beim Skalieren auf null ausfallen würde. Fehlgeschlagene Job-Ausführungen müssen überwacht werden.
+Die [Betriebsanleitung](infra/README.md) beschreibt lokale Tests, die einmalige Umstellung und den Rückweg. Erst nach Einrichtung von `AZURE_FUNCTION_APP_NAME` veröffentlicht GitHub Actions geprüfte Pakete von `main`. Build, Paketierung und lokale Tests ändern nichts in Azure.
 
 ### Speicherung und Nebenläufigkeit
 
@@ -120,29 +122,29 @@ npm run import:sqlite -- .\data\wichteln.db
 npm run import:sqlite -- .\data\wichteln.db --apply
 ```
 
-Für Azure vorher `STORAGE_BACKEND=azure` und `TABLE_ENDPOINT` setzen und dem ausführenden Konto Storage Table Data Contributor auf dem Zielkonto geben. Lokal verwendet der SDK-Client die Azure-CLI-Anmeldung; im Container die Managed Identity. Bestehende Runden werden nie überschrieben. Der Import ist pro Runde atomar sichtbar, aber nicht über die ganze Quelldatei: bei Teilfehlern den Zielstand prüfen, statt den Import blind zu wiederholen. Ein unterbrochener Staging-Import derselben Runde wird bis zur Bereinigung abgewiesen.
+Für Azure vorher `STORAGE_BACKEND=azure` und `TABLE_ENDPOINT` setzen und dem ausführenden Konto Storage Table Data Contributor auf dem Zielkonto geben. Lokal verwendet der SDK-Client die Azure-CLI-Anmeldung; in Azure die Managed Identity. Bestehende Runden werden nie überschrieben. Der Import ist pro Runde atomar sichtbar, aber nicht über die ganze Quelldatei: bei Teilfehlern den Zielstand prüfen, statt den Import blind zu wiederholen. Ein unterbrochener Staging-Import derselben Runde wird bis zur Bereinigung abgewiesen.
 
 Table Storage LRS ist **kein Backup**. Vor echtem Einsatz private, regelmäßig geplante Table-Exporte und eine geprüfte Wiederherstellung einrichten. Diese Exporte enthalten Geheimlinks und persönliche Inhalte und gehören nicht in Git oder Logs. Die Bicep-Dateien richten noch keinen Backup-Job ein.
 
 ### HTTPS und Reverse Proxy
 
-Die App sollte im Internet **nur per HTTPS** erreichbar sein. `TRUST_PROXY=true` ist auf das Container-Apps-Ingress-Verhalten ausgelegt: nur die von Azure angehängte **rechte** IP-Adresse wird vertraut. Bei anderen Proxys müssen deren Header-Regeln dazu passen. `PUBLIC_URL` legt die kanonische Adresse für Vorschauen fest; auf Azure wird andernfalls `CONTAINER_APP_HOSTNAME` verwendet. Persönliche URLs nicht in Zugriffslogs oder Request-Telemetrie erfassen.
+Die App sollte im Internet **nur per HTTPS** erreichbar sein. `TRUST_PROXY=true` nur hinter einem Proxy aktivieren, der die geprüfte Client-IP rechts an `X-Forwarded-For` anhängt. Der Port zählt nicht zum Rate-Limit-Schlüssel. `PUBLIC_URL` legt die kanonische Adresse für Vorschauen fest. Persönliche URLs nicht in Zugriffslogs oder Request-Telemetrie erfassen.
 
 ### Umgebungsvariablen
 
 | Variable | Standard | Bedeutung |
 | --- | --- | --- |
-| `PORT` | `8787` | HTTP-Port |
-| `HOST` | `0.0.0.0` | Adresse, auf der gelauscht wird |
-| `STORAGE_BACKEND` | `azurite` lokal, `azure` im Docker-Image | Datenquelle; Produktion lehnt Azurite ab |
+| `PORT` | `8787` | HTTP-Port des lokalen Node-Servers |
+| `HOST` | `0.0.0.0` | Adresse des lokalen Node-Servers |
+| `STORAGE_BACKEND` | `azurite` lokal, `azure` in der Function App | Datenquelle; Produktion lehnt Azurite ab |
 | `AZURITE_CONNECTION_STRING` | `UseDevelopmentStorage=true` | Nur lokal: Emulator-Verbindung; keine produktiven Schlüssel verwenden |
 | `TABLE_ENDPOINT` | – | Azure-Table-Endpunkt, bei `azure` zwingend |
 | `TABLE_ROUNDS` | `WichtelnRounds` | Tabelle mit Runden und Inhalt |
 | `TABLE_LINKS` | `WichtelnLinks` | Tabelle mit gehashten Link-Lookups |
 | `TABLE_RATES` | `WichtelnRates` | Tabelle mit verteilten Rate-Limits |
 | `AZURE_CLIENT_ID` | – | Client-ID der User-Assigned Managed Identity, von Bicep gesetzt |
-| `CLIENT_DIR` | `dist/client` | Ordner mit dem gebauten Frontend |
-| `PUBLIC_URL` | HTTPS-Hostname aus `CONTAINER_APP_HOSTNAME` auf Azure | Öffentliche Adresse für absolute Links in Vorschauen |
+| `CLIENT_DIR` | `dist/client` | Frontend-Ordner des lokalen Node-Servers |
+| `PUBLIC_URL` | HTTPS-Hostname aus `WEBSITE_HOSTNAME` auf Azure | Öffentliche Adresse für absolute Links in Vorschauen |
 | `TRUST_PROXY` | `false` | `X-Forwarded-*`-Header eines Reverse Proxys vertrauen |
 | `PURGE_CONTENT_DAYS` | `60` | Tage nach der Bescherung, bis Wunschzettel, Nachrichten und „Über mich“ gelöscht werden |
 | `DELETE_GROUP_DAYS` | `400` | Tage nach der Bescherung (bzw. Erstellung), bis die ganze Runde gelöscht wird |

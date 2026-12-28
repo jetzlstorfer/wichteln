@@ -208,7 +208,7 @@ describe('storage contract', () => {
     app = createApp(storage, { trustProxy: true });
     for (let i = 0; i < 11; i++) {
       const response = await app.request('/api/groups', {
-        method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': `spoofed-${i}, 198.51.100.1` },
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': `spoofed-${i}, 198.51.100.1:${5000 + i}` },
         body: JSON.stringify({ name: 'Family', organizerName: 'A' }),
       });
       expect(response.status).toBe(i < 10 ? 201 : 429);

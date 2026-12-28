@@ -9,11 +9,11 @@ param namePrefix string = 'wichteln'
 @minLength(1)
 param githubSubjectPrefix string
 
-@description('Existing ACR name, from the bootstrap deployment outputs.')
-param registryName string
+@description('Function App name from the infrastructure deployment outputs.')
+param appName string
 
-resource registry 'Microsoft.ContainerRegistry/registries@2025-04-01' existing = {
-  name: registryName
+resource app 'Microsoft.Web/sites@2024-04-01' existing = {
+  name: appName
 }
 
 resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
@@ -33,25 +33,15 @@ resource federation 'Microsoft.ManagedIdentity/userAssignedIdentities/federatedI
   }
 }
 
-var contributorRole = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'b24988ac-6180-42a0-ab88-20f7382dd24c')
-var acrPushRole = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '8311e382-0749-4cb8-b61a-304f252e45ec')
+var websiteContributorRole = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'de139f84-1756-47ae-9be6-808fbbe84772')
 
 resource deploymentRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(resourceGroup().id, identity.id, contributorRole)
+  name: guid(app.id, identity.id, websiteContributorRole)
+  scope: app
   properties: {
     principalId: identity.properties.principalId
     principalType: 'ServicePrincipal'
-    roleDefinitionId: contributorRole
-  }
-}
-
-resource pushRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(registry.id, identity.id, acrPushRole)
-  scope: registry
-  properties: {
-    principalId: identity.properties.principalId
-    principalType: 'ServicePrincipal'
-    roleDefinitionId: acrPushRole
+    roleDefinitionId: websiteContributorRole
   }
 }
 

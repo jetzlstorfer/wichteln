@@ -30,12 +30,23 @@ jobs:
         with:
           node-version: '24'
           cache: npm
-      - name: Install dependencies
-        run: npm ci --no-audit --no-fund
+      - run: npm ci --no-audit --no-fund
       - name: Lint, types, tests, build and isolated Table Storage smoke tests
         run: npm run verify
-      - name: Build Linux container
-        run: docker build --platform linux/amd64 --tag wichteln:ci .
+      - name: Package Functions
+        shell: pwsh
+        run: ./infra/package.ps1
+      - name: Test packaged app on the Functions host
+        run: |
+          npm install --global azure-functions-core-tools@4 --no-audit --no-fund
+          FUNC_PATH="$(npm root -g)/azure-functions-core-tools/bin/func" npm run test:functions
+      - uses: actions/upload-artifact@v6
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        with:
+          name: wichteln
+          path: dist/wichteln.zip
+          if-no-files-found: error
+          retention-days: 7
 
   infrastructure:
     name: Infrastructure checks
@@ -46,11 +57,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Lint GitHub Actions workflow
-        run: |
-          docker run --rm --volume "$PWD:/repo:ro" --workdir /repo \
-            rhysd/actionlint:1.7.12 \
-            .github/workflows/ci.yml
-      - name: Compile Bicep templates and parameters
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 .github/workflows/ci.yml
+      - name: Compile Bicep templates and check PowerShell
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -60,145 +68,37 @@ jobs:
           }
           az bicep build-params --file infra/main.bicepparam --stdout | Out-Null
           if ($LASTEXITCODE -ne 0) { throw 'Parameter compilation failed' }
-          $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile(
-            (Join-Path $PWD 'infra/deploy.ps1'), [ref]$null, [ref]$errors
-          ) | Out-Null
-          if ($errors.Count) { throw ($errors.Message -join "`n") }
+          foreach ($file in Get-ChildItem infra -Filter *.ps1) {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$errors) | Out-Null
+            if ($errors.Count) { throw ($errors.Message -join "`n") }
+          }
 
   deploy:
     name: Deploy production
     needs: [application, infrastructure]
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.AZURE_FUNCTION_APP_NAME != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 20
     permissions:
       contents: read
       id-token: write
-    env:
-      AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-      RESOURCE_GROUP: rg-wichteln
-      NAME_PREFIX: wichteln
-      IMAGE_REPOSITORY: wichteln
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Validate OIDC configuration
-        env:
-          CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
-          TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
-        run: |
-          : "${CLIENT_ID:?Set repository variable AZURE_CLIENT_ID}"
-          : "${TENANT_ID:?Set repository variable AZURE_TENANT_ID}"
-          : "${AZURE_SUBSCRIPTION_ID:?Set repository variable AZURE_SUBSCRIPTION_ID}"
-      - name: Sign in to Azure with OIDC
-        uses: azure/login@v3
+      - uses: actions/download-artifact@v7
+        with:
+          name: wichteln
+          path: dist
+      - uses: azure/login@v3
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-      - name: Discover existing deployment
-        id: resources
-        run: |
-          az config set extension.use_dynamic_install=yes_without_prompt
-          az containerapp show --name "$NAME_PREFIX-app" \
-            --resource-group "$RESOURCE_GROUP" --subscription "$AZURE_SUBSCRIPTION_ID" \
-            --output json > "$RUNNER_TEMP/app.json"
-          server=$(jq -er '.properties.configuration.registries[0].server' "$RUNNER_TEMP/app.json")
-          registry=${server%%.*}
-          fqdn=$(jq -er '.properties.configuration.ingress.fqdn' "$RUNNER_TEMP/app.json")
-          {
-            echo "registry=$registry"
-            echo "server=$server"
-            echo "url=https://$fqdn"
-          } >> "$GITHUB_OUTPUT"
-      - name: Build and push immutable image
-        id: image
+      - name: Publish tested package and verify both triggers
+        shell: pwsh
         env:
-          REGISTRY: ${{ steps.resources.outputs.registry }}
-          LOGIN_SERVER: ${{ steps.resources.outputs.server }}
-        run: |
-          tag="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          image="$LOGIN_SERVER/$IMAGE_REPOSITORY:$tag"
-          az acr login --name "$REGISTRY" --subscription "$AZURE_SUBSCRIPTION_ID"
-          docker build --platform linux/amd64 --tag "$image" .
-          docker push "$image"
-          digest=$(az acr repository show --name "$REGISTRY" \
-            --image "$IMAGE_REPOSITORY:$tag" --subscription "$AZURE_SUBSCRIPTION_ID" \
-            --query digest --output tsv)
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid image digest" >&2; exit 1; }
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
-      - name: Deploy app and maintenance job
-        env:
-          DIGEST: ${{ steps.image.outputs.digest }}
-        run: |
-          jq --arg prefix "$NAME_PREFIX" --arg repository "$IMAGE_REPOSITORY" \
-            --arg digest "$DIGEST" '
-            . as $app |
-            ($app.identity.userAssignedIdentities | to_entries |
-              if length == 1 then .[0] else error("Expected one runtime identity") end) as $identity |
-            ($app.properties.template.containers[] | select(.name == "wichteln") |
-              .env | map({key: .name, value: .value}) | from_entries) as $env |
-            {
-              location: $app.location,
-              namePrefix: $prefix,
-              tags: ($app.tags // {}),
-              environmentId: $app.properties.managedEnvironmentId,
-              identityId: $identity.key,
-              identityClientId: $identity.value.clientId,
-              tableEndpoint: $env.TABLE_ENDPOINT,
-              registryServer: $app.properties.configuration.registries[0].server,
-              imageRepository: $repository,
-              imageTag: $digest,
-              publicUrl: ($env.PUBLIC_URL // ""),
-              customDomains: ($app.properties.configuration.ingress.customDomains // []),
-              minReplicas: 1,
-              maxReplicas: ($app.properties.template.scale.maxReplicas // 2)
-            } | map_values({value: .}) |
-            { "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
-              contentVersion: "1.0.0.0", parameters: . }
-          ' "$RUNNER_TEMP/app.json" > "$RUNNER_TEMP/workloads.parameters.json"
-          az deployment group create --name "github-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
-            --resource-group "$RESOURCE_GROUP" --subscription "$AZURE_SUBSCRIPTION_ID" \
-            --template-file infra/workloads.bicep \
-            --parameters @"$RUNNER_TEMP/workloads.parameters.json" --output none
-      - name: Verify ready revision, scheduled job and public health
-        env:
-          APP_URL: ${{ steps.resources.outputs.url }}
-          LOGIN_SERVER: ${{ steps.resources.outputs.server }}
-          DIGEST: ${{ steps.image.outputs.digest }}
-        run: |
-          image="$LOGIN_SERVER/$IMAGE_REPOSITORY@$DIGEST"
-          ready=false
-          for attempt in {1..30}; do
-            az containerapp show --name "$NAME_PREFIX-app" \
-              --resource-group "$RESOURCE_GROUP" --subscription "$AZURE_SUBSCRIPTION_ID" \
-              --output json > "$RUNNER_TEMP/deployed.json"
-            if jq -e --arg image "$image" '
-              .properties.provisioningState == "Succeeded" and
-              .properties.latestRevisionName == .properties.latestReadyRevisionName and
-              .properties.template.scale.minReplicas == 1 and
-              .properties.template.containers[0].image == $image
-            ' "$RUNNER_TEMP/deployed.json" > /dev/null; then
-              ready=true
-              break
-            fi
-            echo "Waiting for the deployed revision (attempt $attempt/30)"
-            sleep 10
-          done
-          "$ready" || { echo "Deployed revision did not become ready" >&2; exit 1; }
-          az containerapp job show --name "$NAME_PREFIX-maintenance" \
-            --resource-group "$RESOURCE_GROUP" --subscription "$AZURE_SUBSCRIPTION_ID" \
-            --output json | jq -e \
-            --arg image "$image" '
-              .properties.provisioningState == "Succeeded" and
-              .properties.template.containers[0].image == $image
-            '
-          curl --fail --silent --show-error --retry 6 --retry-all-errors \
-            --retry-delay 10 --max-time 30 "$APP_URL/api/health" | jq -e '.ok == true'
-          curl --fail --silent --show-error --retry 3 --max-time 30 "$APP_URL/" > /dev/null
-          {
-            echo "Deployed $APP_URL"
-            echo "Image digest: $DIGEST"
-          } >> "$GITHUB_STEP_SUMMARY"
+          SUBSCRIPTION: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          APP_NAME: ${{ vars.AZURE_FUNCTION_APP_NAME }}
+        run: ./infra/deploy.ps1 -Subscription $env:SUBSCRIPTION -FunctionAppName $env:APP_NAME
