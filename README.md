@@ -83,10 +83,10 @@ CI führt `npm run verify` aus und prüft das fertige Paket zusätzlich im lokal
 | Ordner | Inhalt |
 | --- | --- |
 | `client/` | React 19 + React Router + Tailwind CSS 4 (Vite), mobile-first PWA |
-| `server/` | Hono-API, Table Storage (`storage.ts`), Auslosung (`draw.ts`), Aufräumen (`maintenance.ts`) |
+| `server/` | Azure-Trigger (`functions.ts`), lokaler Node-Server (`index.ts`), Hono-API, Table Storage, Auslosung und Bereinigung |
 | `shared/` | Gemeinsame Typen & Limits für Client und Server |
 | `design/source/` | Original-Illustrationen (Christkind, Strohstern, Packerl, Adventkranz …) |
-| `scripts/` | Bildverarbeitung (sharp) für responsive WebP-Varianten, Icons und OG-Bild |
+| `scripts/` | Server-Bundles, isolierte Tests mit Azurite und Bildverarbeitung (sharp) |
 | `infra/` | Bicep für Azure Functions Flex Consumption, Storage und Managed Identity, Paketierung und Veröffentlichung |
 
 `npm run build` erzeugt `dist/client` (Frontend), `dist/server/index.js` (lokaler Node-Server) sowie `dist/functions.js`, `dist/host.json` und `dist/package.json` für Azure Functions. Beide Server-Bundles laufen ohne mitgelieferte `node_modules`.
@@ -95,17 +95,20 @@ CI führt `npm run verify` aus und prüft das fertige Paket zusätzlich im lokal
 
 ### Azure Functions Flex Consumption
 
-Eine Function App liefert Frontend, Einladungs-Vorschauen, PWA-Manifest und API unter derselben Adresse aus. Der HTTP-Trigger verwendet dieselbe Hono-App wie der lokale Server. Die drei Tabellen und die Managed Identity bleiben erhalten. Es gibt keine dauerhaft reservierte Instanz; der erste Aufruf nach einer Pause kann etwas länger dauern. Speicher, Transaktionen, Aufrufe und ausgehende Daten können Kosten verursachen.
+Unter **https://wichteln.jetzlstorfer.org** läuft eine einzige Function App in Azure West Europe (Linux, Node.js 24, Flex Consumption FC1). Cloudflare verweist per DNS direkt auf die App. Azure verwaltet das HTTPS-Zertifikat. Es gibt weder einen separaten Webserver fürs Frontend noch Container oder eine Image-Registry.
 
-Ein Timer in derselben Function App startet die Bereinigung täglich um 02:00 UTC, auch ohne Besucher. Bei Fehlern erfolgen bis zu drei Wiederholungen. Für lokale Entwicklung bei Bedarf `npm run maintenance` aufrufen.
+- **`web`** liefert über dieselbe Hono-App wie der lokale Server die PWA, Einladungs-Vorschauen, das persönliche Manifest und die API aus. Der Browser darf Dateien mit Inhalts-Hash ein Jahr lang zwischenspeichern, persönliche Seiten und API-Antworten dagegen nicht.
+- **`maintenance`** startet die Bereinigung täglich um 02:00 UTC, auch ohne Besucher. Bei Fehlern folgen bis zu drei Wiederholungen im Abstand von einer Minute. Für lokale Tests mit Azurite gibt es `npm run maintenance`.
 
-Die [Betriebsanleitung](infra/README.md) beschreibt lokale Tests, die einmalige Umstellung und den Rückweg. Erst nach Einrichtung von `AZURE_FUNCTION_APP_NAME` veröffentlicht GitHub Actions geprüfte Pakete von `main`. Build, Paketierung und lokale Tests ändern nichts in Azure.
+Die App greift per Managed Identity auf drei Azure-Tabellen zu. Der private Blob-Speicher im selben Konto enthält das Anwendungspaket und den Zustand des Functions-Hosts. Es gibt keine ständig aktive Instanz. Nach einer Pause kann der erste Aufruf länger dauern. Auch ohne Besucher können Kosten für Speicherung, Transaktionen und Bereinigung anfallen. Jede Anfrage, auch nach einer statischen Datei, kann eine Ausführung auslösen.
+
+GitHub Actions veröffentlicht nach erfolgreichen Prüfungen auf `main` genau das getestete ZIP-Paket per OpenID Connect. Pull Requests, lokale Builds und lokale Tests ändern nichts in Azure. Die [Betriebsanleitung](infra/README.md) beschreibt Infrastruktur, DNS und HTTPS, Berechtigungen, Bereinigung und die Rückkehr zu einem früheren Paket.
 
 ### Speicherung und Nebenläufigkeit
 
 Jede Runde ist eine Table-Partition. Personen, Regeln, Wünsche und Nachrichten werden als einzelne Entities gespeichert; alle Paarungen passen in eine gemeinsame Auslosungs-Entity. Jede Änderung aktualisiert die Runden-Entity mit einem ETag in derselben atomaren Transaktion. Konflikte werden auf einem neu gelesenen Stand erneut geprüft: doppelte Namensauswahl, verlorene Änderungen und eine Auflösung ohne aktuelle Zustimmung aller bleiben ausgeschlossen.
 
-Nachrichten haben eine fortlaufende Sequenz; Lesestände liegen an der Person statt an jeder einzelnen Nachricht. Zurücksetzen und Bereinigung wechseln eine Generation, wodurch auch mehr als 100 Nachrichten bzw. 1.200 Wünsche atomar unsichtbar werden. Der Job entfernt die alten Entities anschließend physisch. Das Entfernen einer Person macht ihre Wünsche und Regeln sofort unzugänglich; die physische Entfernung erfolgt spätestens beim nächsten erfolgreichen Job.
+Nachrichten haben eine fortlaufende Sequenz; Lesestände liegen an der Person statt an jeder einzelnen Nachricht. Zurücksetzen und Bereinigung wechseln eine Generation, wodurch auch mehr als 100 Nachrichten bzw. 1.200 Wünsche atomar unsichtbar werden. Die Bereinigungsfunktion entfernt die alten Entities anschließend physisch. Das Entfernen einer Person macht ihre Wünsche und Regeln sofort unzugänglich; die physische Entfernung erfolgt spätestens beim nächsten erfolgreichen Durchlauf.
 
 Link-Lookups enthalten nur SHA-256-Schlüssel und eine Runden-ID. Da verschiedene Partitionen nicht gemeinsam transaktional sind, werden neue Lookups vor dem Runden-Commit angelegt. Sie gewähren allein keinen Zugang: jeder Aufruf prüft den Token erneut an der aktuellen Runde. Verwaiste Lookups werden nach einer Sicherheitsfrist von 24 Stunden entfernt. Neue Runden werden erst nach vollständig geschriebenen Entities veröffentlicht; ein abgebrochener Import bleibt unsichtbar und wird nach 24 Stunden bereinigt.
 

@@ -1,7 +1,17 @@
 # Wichteln on Azure Functions
 
-One Linux **Flex Consumption** app (FC1, Node 24, 512 MB, no always-ready
-instances) runs two triggers:
+Production is **https://wichteln.jetzlstorfer.org**. Cloudflare provides DNS
+only. Azure terminates HTTPS and runs one Linux **Flex Consumption** app
+(FC1, Node 24, 512 MB, up to 40 instances, no always-ready instances).
+
+| Resource in `rg-wichteln` (West Europe) | Purpose |
+| --- | --- |
+| `wichteln-fn-4uxkwgzlvnafy` on `wichteln-flex` | Same-origin PWA, API and daily cleanup from one ZIP |
+| `st4uxkwgzlvnafy` | Three application tables, private deployment blobs and Functions host state |
+| `wichteln-identity` | Runtime and package storage access via managed identity |
+| `wichteln-github` | GitHub Actions OIDC, Website Contributor scoped to the Function App |
+
+`server/src/functions.ts` registers two triggers:
 
 - `web` serves the bundled Vite client, personalized invitation previews, PWA
   manifest and Hono API. The host route prefix is empty because Hono already
@@ -9,11 +19,15 @@ instances) runs two triggers:
   Functions auth; the application still validates each private link.
 - `maintenance` runs at 02:00 UTC daily, with up to three one-minute retries.
   Table Storage has no automatic entity expiry. Keep one scheduler active even
-  out of season to purge personal content after 60 days and rounds after 400.
-  Check failed executions and arrange alerts without collecting request URLs.
+  out of season. The timer purges wishes, messages and profile text more than
+  60 days after the exchange, deletes rounds more than 400 days after the
+  exchange (or creation if undated), and sweeps obsolete rows. Cutoffs use
+  the Vienna calendar date.
 
 Compute can scale to zero. The first request after inactivity can be slower.
-Static files are also HTTP executions; browser caching reduces repeat requests.
+Static files are also HTTP executions. Fingerprinted assets are immutable for
+one year, images and icons cache for a week, and private pages and API responses
+use `no-store`.
 There is no standing compute reservation or image registry. Stored data, host
 leases, deployment packages, cleanup, transactions, egress and any traffic
 (including bots or uptime checks) can still cost money. Free grants are shared
@@ -47,14 +61,15 @@ expired test round disappears. Set `FUNC_PATH` to the native `func`/`func.exe`
 binary if it isn't on PATH or the npm installation uses a Windows command shim.
 For ordinary development use `npm run dev:storage` and `npm run dev` instead.
 
-## Runtime resources
+## Storage and identity
 
-`main.bicep` uses the original `uniqueString(resourceGroup().id, namePrefix)`
-and `st` prefix. In the same subscription, `rg-wichteln`, West Europe and
-`wichteln` prefix this reuses the existing Standard_LRS account, `WichtelnRounds`,
-`WichtelnLinks`, `WichtelnRates`, and `wichteln-identity`. No export/import,
-schema change or link regeneration is needed. **Never delete the resource group
-or storage account to retire the old hosting.** LRS is not a backup.
+`main.bicep` derives names from `uniqueString(resourceGroup().id, namePrefix)`.
+Keep the subscription, resource group and `wichteln` prefix stable. The
+Standard_LRS account holds `WichtelnRounds`, `WichtelnLinks` and `WichtelnRates`.
+Deploying code does not require exporting data, changing the schema or
+regenerating links. **Never delete the resource group or storage account as
+part of a release or rollback.** LRS is not a backup. Arrange private backups
+and test restoration separately; the templates do not create a backup job.
 
 Shared keys and public blob access stay disabled. The runtime identity has
 Storage Table Data Contributor and Storage Blob Data Owner on that account.
@@ -69,70 +84,74 @@ No Application Insights, access logging or Log Analytics workspace is provisione
 Private URLs, including manifest query strings, contain bearer tokens. Do not
 record them in telemetry, logs, screenshots or release output.
 
-## Cutover (operator approval required)
+## Infrastructure changes
 
-Local testing does **not** change the live site or bill. The following steps
-modify Azure and DNS. Use explicit subscription scoping, a current Azure CLI
-and a principal allowed to create role assignments. Keep the previous release,
-DNS target and certificate details for rollback.
+Run the following PowerShell setup from the repository root. Use a principal
+permitted to create role assignments for infrastructure, not the CI identity.
 
-1. Back up the tables privately and verify restoration. Confirm the resource
-   group, prefix and current storage name. Review an incremental deployment
-   preview; stop if it would replace the account, tables or runtime identity.
-   Start with the new timer disabled while the existing job is active.
+```powershell
+$sub = '<approved subscription ID>'
+$rg = 'rg-wichteln'
+$app = 'wichteln-fn-4uxkwgzlvnafy'
+$target = @('--subscription', $sub, '--resource-group', $rg)
+```
 
-   ```powershell
-   $sub = '<approved subscription ID>'
-   $rg = 'rg-wichteln'
-   $target = @('--subscription', $sub, '--resource-group', $rg)
-   $params = @('--parameters', '.\infra\main.bicepparam', 'enableMaintenance=false')
-   az deployment group what-if @target @params
-   # Only after approval:
-   $outputs = az deployment group create @target --name wichteln-flex @params --query properties.outputs -o json | ConvertFrom-Json
-   if ($LASTEXITCODE -ne 0) { throw 'Infrastructure deployment failed' }
-   $app = $outputs.appName.value
-   $outputs.storageAccountName.value
-   $outputs.appUrl.value
-   ```
+For infrastructure changes only, review the preview first. Stop if it would
+replace the account, tables or runtime identity. Use incremental mode; DNS,
+the custom hostname and its managed TLS binding are managed separately.
 
-2. Allow time for role propagation. Publish the locally tested ZIP only after
-   confirming the storage account. The script checks the target, both trigger
-   registrations, the homepage and `/api/health`. It never invokes maintenance.
+```powershell
+az deployment group what-if @target --parameters .\infra\main.bicepparam
+# Only after review and approval:
+az deployment group create @target --mode Incremental --name wichteln-flex --parameters .\infra\main.bicepparam --query properties.outputs
+```
 
-   ```powershell
-   .\infra\deploy.ps1 -Subscription $sub -ResourceGroup $rg -FunctionAppName $app
-   ```
+`main.bicepparam` enables daily maintenance. If provisioning a second app
+against the same tables, override `enableMaintenance=false` on that app
+until the original scheduler is disabled and drained.
 
-3. On the generated hostname verify the UI, static assets, preview metadata,
-   private route headers and rate limiting through Azure ingress. Confirm
-   `X-Forwarded-For` ends in the trusted client address without logging links.
-   Validate `wichteln.jetzlstorfer.org` on the Function App using its **own**
-   domain-verification TXT record. Preserve the previous verification record
-   during rollback. Point the DNS-only Cloudflare CNAME to the new default
-   hostname and bind a [site-scoped managed TLS certificate](https://learn.microsoft.com/azure/azure-functions/flex-consumption-how-to#configure-site-scoped-certificates).
-   Verify HTTPS, `/`, `/api/health` and a private test invitation on the
-   original domain. Keep the CNAME direct for certificate renewal.
-   Custom-domain links, local storage and installed PWAs retain their origin.
-   Links using the generated `azurecontainerapps.io` hostname will stop working
-   on retirement: privately replace just their hostname before teardown.
+## DNS and HTTPS
 
-4. Stop the old scheduled job and wait for running executions to finish. Enable
-   the new timer with the checked-in parameters (`enableMaintenance=true`):
+In Cloudflare's `jetzlstorfer.org` zone, use these records with TTL Auto:
 
-   ```powershell
-   az deployment group create @target --name wichteln-flex --parameters .\infra\main.bicepparam -o none
-   if ($LASTEXITCODE -ne 0) { throw 'Timer activation failed' }
-   ```
+| Type | Name | Value |
+| --- | --- | --- |
+| CNAME | `wichteln` | `wichteln-fn-4uxkwgzlvnafy.azurewebsites.net` (DNS only, no proxy or flattening) |
+| TXT | `asuid.wichteln` | The site's `customDomainVerificationId`, obtained below |
 
-   Verify the next scheduled run. For rollback, disable the new timer, restore
-   the old job and DNS binding, and leave the shared tables untouched.
+```powershell
+az resource show @target --name $app --resource-type Microsoft.Web/sites --api-version 2025-03-01 --query properties.customDomainVerificationId -o tsv
+```
 
-5. After acceptance and separate teardown approval, remove the superseded
-   `wichteln-maintenance` job, `wichteln-app`, its obsolete certificate and
-   dedicated Container Apps environment, and the old Basic registry. Review
-   unused role assignments, including the former CI resource-group Contributor
-   and registry grants. Incremental Bicep **does not remove** those resources
-   or permissions. Check Cost Management after billing catches up.
+Keep the [verification TXT record](https://learn.microsoft.com/azure/app-service/app-service-web-tutorial-custom-domain)
+for domain protection. For a new binding, publish the TXT first, then add
+`wichteln.jetzlstorfer.org` under **Function App > Custom domains**. With the
+direct CNAME in place, issue a free [site-scoped App Service managed certificate](https://learn.microsoft.com/azure/azure-functions/flex-consumption-how-to#configure-site-scoped-certificates)
+and bind it with **SNI SSL**. Keep the direct CNAME for automatic renewal.
+The ARM resources are `Microsoft.Web/sites/certificates` and
+`Microsoft.Web/sites/hostNameBindings`, not a shared webspace certificate.
+
+Use the custom domain for invitations and installed PWAs. If a saved link uses
+a retired generated hostname, privately replace only its hostname with
+`wichteln.jetzlstorfer.org`; do not paste the full link into a support ticket.
+
+## Production checks
+
+After a release, check the custom domain with normal TLS verification.
+`/api/live` checks HTTP handling; `/api/health` also reads all three tables.
+Neither proves the timer completed. These checks do not create rounds.
+
+```powershell
+$base = 'https://wichteln.jetzlstorfer.org'
+if (!(Invoke-RestMethod "$base/api/health").ok) { throw 'Storage unavailable' }
+if ((Invoke-WebRequest "$base/").Content -notmatch 'id="root"') { throw 'Missing app shell' }
+az functionapp function list @target --name $app --query '[].{name:name,disabled:isDisabled,schedule:config.bindings[0].schedule}' -o table
+```
+
+Both functions should be enabled. `AzureWebJobs.maintenance.Disabled` must
+be `false` in production. Check scheduled execution outcomes separately;
+retain only aggregate counts or error categories, not request URLs. Never
+invoke the production timer as a smoke test: it deletes expired content.
 
 ## GitHub Actions
 
@@ -144,10 +163,10 @@ package using OIDC. PRs cannot deploy. There is no infrastructure deployment,
 DNS change, table migration or teardown in CI.
 
 For one-time setup, `github-actions.bicep` grants the separate `wichteln-github`
-identity Website Contributor only on this Function App. Reuse the exact
-GitHub subject prefix (including immutable IDs where enabled); the template
-adds `:ref:refs/heads/main`. Existing broad permissions are not automatically
-revoked. With the variables from the cutover, after approval:
+identity Website Contributor only on this Function App. No resource-group
+Contributor or storage data role is needed for CI. Use the variables from
+**Infrastructure changes** and the exact GitHub subject prefix (including
+immutable IDs where enabled); the template adds `:ref:refs/heads/main`.
 
 ```powershell
 $oidc = gh api repos/jetzlstorfer/wichteln/actions/oidc/customization/sub | ConvertFrom-Json
@@ -160,3 +179,25 @@ gh variable set AZURE_SUBSCRIPTION_ID --body $ci.subscriptionId.value
 # Set last, only when ready to release from main:
 gh variable set AZURE_FUNCTION_APP_NAME --body $app
 ```
+
+## Roll back a release
+
+Choose a successful `main` CI run with a known-good, compatible Functions
+package. Verify its commit and job results before publishing. Use a fresh
+download directory, not an unrelated local build.
+
+```powershell
+$run = '<successful CI run ID>'
+gh run view $run --json headSha,headBranch,conclusion,jobs
+# After verification and approval:
+$dir = Join-Path $env:TEMP "wichteln-$run"
+if (Test-Path $dir) { throw 'Choose an empty download location' }
+gh run download $run --name wichteln --dir $dir
+if ($LASTEXITCODE -ne 0) { throw 'Artifact download failed' }
+.\infra\deploy.ps1 -Subscription $sub -ResourceGroup $rg -FunctionAppName $app -Package (Join-Path $dir 'wichteln.zip')
+```
+
+The script checks the generated hostname, storage health, app shell and
+trigger registration. Repeat the production checks above. If the artifact
+has expired, revert the faulty code through normal review and CI instead.
+Do not change DNS, restore tables or start a second scheduler to roll back code.
