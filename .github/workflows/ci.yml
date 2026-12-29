@@ -40,7 +40,7 @@ jobs:
         run: |
           npm install --global azure-functions-core-tools@4 --no-audit --no-fund
           FUNC_PATH="$(npm root -g)/azure-functions-core-tools/bin/func" npm run test:functions
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         with:
           name: wichteln
@@ -87,7 +87,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           name: wichteln
           path: dist

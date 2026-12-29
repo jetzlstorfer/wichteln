@@ -112,10 +112,16 @@ try {
       if (!js.ok || !js.headers.get('content-type')?.includes('javascript') || !(await js.text()).length) {
         throw new Error('Application JavaScript was not served');
       }
+      if (js.headers.get('cache-control') !== 'public, max-age=31536000, immutable') {
+        throw new Error('Fingerprint-based JavaScript caching is missing');
+      }
       const icon = await fetch(`${origin}/icons/icon-192.png`);
       const expected = await readFile(path.resolve('dist', 'client', 'icons', 'icon-192.png'));
       if (icon.headers.get('content-type') !== 'image/png' || !expected.equals(Buffer.from(await icon.arrayBuffer()))) {
         throw new Error('Binary asset was missing or corrupted');
+      }
+      if (icon.headers.get('cache-control') !== 'public, max-age=604800') {
+        throw new Error('App icon caching is missing');
       }
       const created = await fetch(`${origin}/api/groups`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
